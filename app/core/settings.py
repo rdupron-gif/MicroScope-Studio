@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "MicroScope Studio"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.5.0"
 APP_DIR_NAME = "MicroScopeStudio"
 
 
@@ -45,6 +45,9 @@ DEFAULTS: dict[str, Any] = {
     "thermal_index": -1,
     "thermal_name": "",
     "thermal_backend": "Media Foundation",  # backend qui a effectivement ouvert la caméra
+    "thermal_stack": "auto",                # flux empilé : auto | haut | bas | entier
+    "thermal_rotation": 0,                  # 0 | 90 | 180 | 270
+    "thermal_enhance": False,               # contraste local (CLAHE)
     "thermal_autodetect": True,             # laisser l'application retrouver la thermique
     "thermal_width": 0,
     "thermal_height": 0,

@@ -203,6 +203,36 @@ def apply_emissivity(temps: np.ndarray, emissivity: float, ambient_c: float = 20
     return corrected.astype(np.float32)
 
 
+def rotate_levels(values: np.ndarray, degrees: int) -> np.ndarray:
+    """Fait pivoter une matrice de mesures (0, 90, 180 ou 270 degrés)."""
+    degrees = int(degrees) % 360
+    if degrees == 90:
+        return cv2.rotate(values, cv2.ROTATE_90_CLOCKWISE)
+    if degrees == 180:
+        return cv2.rotate(values, cv2.ROTATE_180)
+    if degrees == 270:
+        return cv2.rotate(values, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return values
+
+
+def enhance_levels(values: np.ndarray) -> np.ndarray:
+    """Renforce le contraste local (CLAHE) d'une image de niveaux.
+
+    Utile quand un pilote livre un flux déjà converti : la dynamique est
+    écrasée et les détails se distinguent mal.
+    """
+    if values is None or values.size == 0:
+        return values
+    low = float(np.min(values))
+    high = float(np.max(values))
+    if high - low < 1e-6:
+        return values
+    normalized = ((values - low) / (high - low) * 255.0).clip(0, 255).astype(np.uint8)
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    boosted = clahe.apply(normalized).astype(np.float32)
+    return boosted / 255.0 * (high - low) + low
+
+
 @dataclass
 class ThermalFrame:
     image: np.ndarray                     # image colorisée BGR prête à l'affichage
@@ -217,7 +247,38 @@ class ThermalFrame:
     levels: np.ndarray | None = None      # niveaux bruts (pour la calibration)
 
 
-def frame_levels(frame: np.ndarray) -> tuple[np.ndarray, str]:
+def stack_halves(gray: np.ndarray, mode: str = "auto") -> tuple[np.ndarray, str]:
+    """Découpe un flux « empilé » et garde une seule moitié.
+
+    Certains modules diffusent une trame de 160x240 alors que l'image utile fait
+    160x120 : l'autre moitié contient le tampon de mesure brut (ou du bourrage).
+    L'afficher donne une image coupée en deux, deux fois trop haute.
+
+    ``mode`` : ``auto`` (garde la moitié qui ressemble le plus à une image),
+    ``haut``, ``bas`` ou ``entier`` (aucun recadrage).
+    """
+    height, width = gray.shape[:2]
+    if mode == "entier" or height < 8 or height % 2 or height * 2 != width * 3:
+        return gray, ""
+    half = height // 2
+    top = gray[:half]
+    bottom = gray[half:]
+    if mode == "haut":
+        return top, "moitié haute"
+    if mode == "bas":
+        return bottom, "moitié basse"
+
+    def structure(block: np.ndarray) -> float:
+        """Une vraie image a des contours ; un tampon brut ou un aplat n'en a pas."""
+        return float(cv2.Laplacian(block, cv2.CV_32F).var())
+
+    top_score, bottom_score = structure(top), structure(bottom)
+    if bottom_score >= top_score * 1.5:
+        return bottom, "moitié basse"
+    return top, "moitié haute"
+
+
+def frame_levels(frame: np.ndarray, stack: str = "auto") -> tuple[np.ndarray, str]:
     """Extrait la matrice numérique exploitable d'une trame brute OpenCV."""
     if frame is None or frame.size == 0:
         return np.zeros((1, 1), np.float32), "vide"
@@ -238,11 +299,21 @@ def frame_levels(frame: np.ndarray) -> tuple[np.ndarray, str]:
         raw = frame.reshape(height, width * 2).astype(np.uint32)
         low = raw[:, 0::2]
         high = raw[:, 1::2]
-        return ((low | (high << 8)).astype(np.float32)), "yuyv16"
+        block = (low | (high << 8)).astype(np.uint16)
+        # Modules empilés : la moitié du tampon est du bourrage, on l'écarte.
+        if height % 2 == 0 and height >= 4:
+            half = height // 2
+            top_padding = _is_padding(block[:half])
+            bottom_padding = _is_padding(block[half:])
+            if top_padding != bottom_padding:
+                useful = block[half:] if top_padding else block[:half]
+                return useful.astype(np.float32), "packed"
+        return block.astype(np.float32), "yuyv16"
 
     if frame.ndim == 3 and frame.shape[2] in (3, 4):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY if frame.shape[2] == 3 else cv2.COLOR_BGRA2GRAY)
-        return gray.astype(np.float32), "y8"
+        useful, _where = stack_halves(gray, stack)
+        return useful.astype(np.float32), "y8"
 
     return frame.astype(np.float32), "y8"
 
@@ -402,39 +473,65 @@ class ThermalSettings:
     #: Couples (index, backend) à essayer, dans l'ordre. Le dernier champ indique
     #: si la trame doit obligatoirement porter une mesure (recherche automatique).
     candidates: list[tuple[int, str, bool]] = field(default_factory=list)
+    #: recadrage d'un flux empilé : auto | haut | bas | entier
+    stack: str = "auto"
+    #: rotation appliquée à l'image (0, 90, 180, 270)
+    rotation: int = 0
+    #: renforcement du contraste local
+    enhance: bool = False
     #: N'accepte que les flux reconnus comme thermiques (aucun repli).
     strict: bool = False
 
 
-def thermal_attempts(options: ThermalSettings) -> list[tuple[int, str, bool, bool | None]]:
-    """Couples (index, backend, vérifié, conversion) à essayer, dans l'ordre.
+@dataclass(frozen=True)
+class Attempt:
+    """Une façon d'ouvrir une caméra : index, backend, format, conversion."""
 
-    Les premières tentatives portent sur la caméra choisie par l'utilisateur.
-    Les suivantes, marquées « vérifiées », explorent les autres périphériques :
-    sur un PC où DirectShow et Media Foundation ne numérotent pas les caméras
-    dans le même ordre, c'est ce qui retrouve la thermique.
+    index: int
+    backend: str
+    verified: bool = False
+    convert: bool | None = False
+    fourcc: str | None = None
+    width: int = 0
+    height: int = 0
+
+
+def thermal_attempts(options: ThermalSettings) -> list[Attempt]:
+    """Façons d'ouvrir la caméra, dans l'ordre où elles ont le plus de chances.
+
+    Les premières tentatives portent sur la caméra choisie par l'utilisateur :
+    d'abord le réglage qui a déjà fonctionné, puis le même flux demandé
+    explicitement en **YUY2 non compressé** — beaucoup de modules annoncent
+    aussi du MJPG, et un pilote qui négocie du MJPG livre une image convertie
+    dans laquelle la mesure 16 bits est détruite. Les tentatives marquées
+    « vérifiées » explorent ensuite les autres périphériques : sur un PC où
+    DirectShow et Media Foundation ne numérotent pas les caméras dans le même
+    ordre, c'est ce qui retrouve la thermique.
     """
     index = options.index
-    pairs: list[tuple[int, str, bool, bool | None]] = []
+    pairs: list[Attempt] = []
     if index >= 0:
-        pairs.append((index, options.backend, False, False))
-        pairs.append((index, "Media Foundation", False, False))
-        pairs.append((index, "DirectShow", False, False))
+        pairs.append(Attempt(index, options.backend, convert=False))
+        pairs.append(Attempt(index, "Media Foundation", convert=False))
+        pairs.append(Attempt(index, "DirectShow", convert=False))
+        pairs.append(Attempt(index, "Media Foundation", convert=False, fourcc="YUY2"))
+        pairs.append(Attempt(index, "DirectShow", convert=False, fourcc="YUY2"))
+        pairs.append(Attempt(index, "Media Foundation", convert=False, fourcc="YUY2", width=160, height=240))
         if not options.strict:
-            pairs.append((index, options.backend, False, None))
-            pairs.append((index, "Media Foundation", False, None))
+            pairs.append(Attempt(index, options.backend, convert=None))
+            pairs.append(Attempt(index, "Media Foundation", convert=None))
     for candidate in options.candidates:
-        pairs.append((candidate[0], candidate[1], bool(candidate[2]), False))
-    seen: set[tuple[int, str, bool | None]] = set()
-    ordered: list[tuple[int, str, bool, bool | None]] = []
+        pairs.append(Attempt(candidate[0], candidate[1], verified=bool(candidate[2]), convert=False))
+    seen: set[tuple[int, str, bool | None, str | None, int, int]] = set()
+    ordered: list[Attempt] = []
     for item in pairs:
-        key = (item[0], item[1], item[3])
-        if item[0] < 0 or item[1] not in BACKENDS or key in seen:
+        key = (item.index, item.backend, item.convert, item.fourcc, item.width, item.height)
+        if item.index < 0 or item.backend not in BACKENDS or key in seen:
             continue
         seen.add(key)
         ordered.append(item)
     if options.strict:
-        ordered = [item for item in ordered if item[2]]
+        ordered = [item for item in ordered if item.verified]
     return ordered
 
 
@@ -461,11 +558,16 @@ class ThermalWorker(QThread):
         self._stop_requested = False
         #: journal des essais, repris dans le rapport de diagnostic
         self.notes: list[str] = []
+        #: un flux converti par le pilote a été vu (mesure perdue)
+        self.converted_seen = False
+        #: la caméra retenue transporte-t-elle vraiment une mesure ?
+        self.thermal_ok = False
 
     # ------------------------------------------------------------- contrôle
     def update_display(self, **kwargs) -> None:
         with self._lock:
-            for key in ("palette", "vmin", "vmax", "auto_range", "emissivity"):
+            for key in ("palette", "vmin", "vmax", "auto_range", "emissivity", "stack",
+                        "rotation", "enhance"):
                 if key in kwargs and kwargs[key] is not None:
                     setattr(self.options, key, kwargs[key])
 
@@ -492,7 +594,7 @@ class ThermalWorker(QThread):
         return self._raw_shape
 
     # ------------------------------------------------------------------ run
-    def _attempts(self) -> list[tuple[int, str, bool, bool | None]]:
+    def _attempts(self) -> list[Attempt]:
         return thermal_attempts(self.options)
 
     def _first_frame(self, cap, patience: float = 4.0):
@@ -519,52 +621,69 @@ class ThermalWorker(QThread):
 
     def _open(self):
         """Ouvre la première caméra qui répond, en préférant une vraie thermique."""
-        fallback: tuple[int, str, bool | None] | None = None
-        for index, backend, verified, convert in self._attempts():
-            if not self._running and self._stopping():
+        fallback: Attempt | None = None
+        for attempt in self._attempts():
+            if self._stopping():
                 break
-            self.probing.emit(f"Essai caméra {index} · {backend}…")
+            index, backend = attempt.index, attempt.backend
+            details = f"{'YUY2' if attempt.fourcc else 'auto'}" + (
+                f" {attempt.width}x{attempt.height}" if attempt.width else ""
+            )
+            self.probing.emit(f"Essai caméra {index} · {backend} · {details}…")
             cap = open_capture(
                 index,
-                self.options.width,
-                self.options.height,
+                attempt.width or self.options.width,
+                attempt.height or self.options.height,
                 0,
                 backend,
-                convert_rgb=convert,
-                fourcc=None,
+                convert_rgb=attempt.convert,
+                fourcc=attempt.fourcc,
             )
             if cap is None:
-                self.notes.append(f"{index} · {backend} : ouverture impossible")
+                self.notes.append(f"{index} · {backend} · {details} : ouverture impossible")
                 continue
             frame = self._first_frame(cap)
             if frame is None:
-                self.notes.append(f"{index} · {backend} : aucune image")
+                self.notes.append(f"{index} · {backend} · {details} : aucune image")
                 cap.release()
                 continue
             came_from = signature_of(frame)
-            self.notes.append(f"{index} · {backend} : {came_from.text}")
+            self.notes.append(f"{index} · {backend} · {details} : {came_from.text}")
             if came_from.thermal:
                 self.active_index = index
                 self.active_backend = backend
                 self.signature_text = came_from.text
+                self.thermal_ok = True
                 return cap, frame, backend, index
             cap.release()
-            if verified:
+            if came_from.kind == "converti":
+                self.converted_seen = True
+            if attempt.verified or came_from.kind == "converti":
+                # Un flux converti par le pilote n'est pas une solution de
+                # repli : il afficherait une image coupée en deux avec des
+                # « niveaux » qui ne veulent rien dire.
                 continue
             # Périphérique qui répond mais ne transporte pas de mesure : on le
             # garde en réserve et on continue à chercher mieux.
             if fallback is None:
-                fallback = (index, backend, convert)
+                fallback = attempt
         if fallback is not None and not self.options.strict:
-            index, backend, convert = fallback
-            cap = open_capture(index, self.options.width, self.options.height, 0, backend, convert_rgb=convert, fourcc=None)
+            cap = open_capture(
+                fallback.index,
+                fallback.width or self.options.width,
+                fallback.height or self.options.height,
+                0,
+                fallback.backend,
+                convert_rgb=fallback.convert,
+                fourcc=fallback.fourcc,
+            )
             if cap is not None:
                 frame = self._first_frame(cap)
                 if frame is not None:
-                    self.active_index = index
-                    self.active_backend = backend
+                    self.active_index = fallback.index
+                    self.active_backend = fallback.backend
                     self.signature_text = signature_of(frame).text
-                    return cap, frame, backend, index
+                    return cap, frame, fallback.backend, fallback.index
                 cap.release()
         return None, None, "", -1
 
@@ -575,10 +694,18 @@ class ThermalWorker(QThread):
         cap, first, backend, index = self._open()
         if cap is None:
             if not self._stop_requested:
+                if self.converted_seen:
+                    detail = (
+                        "Le pilote livre le flux déjà converti en couleurs (image "
+                        "coupée en deux) : la mesure 16 bits est perdue. "
+                    )
+                else:
+                    detail = "Aucune caméra branchée ne transmet de mesure. "
                 self.failed.emit(
                     "Caméra thermique injoignable.\n"
-                    "Aucune caméra branchée ne transmet de mesure : essayez "
-                    "« Rechercher la caméra thermique » dans le menu Caméra."
+                    + detail
+                    + "Essayez « Rechercher la caméra thermique » dans le menu Caméra, "
+                    "puis transmettez le rapport automatique."
                 )
             return
         if index >= 0:
@@ -631,7 +758,7 @@ class ThermalWorker(QThread):
 
     # -------------------------------------------------------------- analyse
     def _process(self, frame: np.ndarray) -> None:
-        levels, kind = frame_levels(frame)
+        levels, kind = frame_levels(frame, self.options.stack)
         with self._lock:
             options = self.options
             encoding = options.encoding
@@ -641,6 +768,8 @@ class ThermalWorker(QThread):
             auto_range = bool(options.auto_range)
             emissivity = float(options.emissivity)
             profile = options.profile
+            rotation = int(options.rotation)
+            enhance = bool(options.enhance)
 
         values, unit, calibrated = decode_temperature(levels, kind, encoding, profile)
 
@@ -661,6 +790,13 @@ class ThermalWorker(QThread):
             values = apply_emissivity(values, emissivity)
             if not np.all(np.isfinite(values)):
                 values = np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+
+        # Rotation demandée : on tourne les mesures avant tout calcul, pour que
+        # le curseur, les marqueurs et les statistiques restent cohérents.
+        values = rotate_levels(values, rotation)
+
+        if enhance:
+            values = enhance_levels(values)
 
         if auto_range and values.size:
             low = float(np.percentile(values, 1.0))

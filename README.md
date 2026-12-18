@@ -57,7 +57,7 @@ PyInstaller, régénère l'icône et recompile.
 fabriquer_installeur.bat
 ```
 
-Le résultat est `dist\MicroScope Studio Setup 1.2.0.exe` : un seul fichier à
+Le résultat est `dist\MicroScope Studio Setup 1.5.0.exe` : un seul fichier à
 transmettre ou à copier, qui installe l'application sans droits administrateur
 dans `%LOCALAPPDATA%\Programs\MicroScope Studio`, en français, avec un raccourci
 dans le menu Démarrer (et sur le Bureau si on le demande) et un désinstalleur
@@ -196,6 +196,36 @@ Deux outils dans le menu **Caméra** :
 - **Diagnostic thermique…**, bouton **Analyser toutes les caméras** : décrit pour
   chaque périphérique ce qu'il diffuse réellement (signature, forme, valeurs) et
   permet d'enregistrer le rapport dans `Pictures\Microscope\_diagnostic`.
+
+### Flux « empiré » : image coupée en deux
+
+Certains modules diffusent une trame de 160x240 alors que l'image utile fait
+160x120 : l'autre moitié contient le tampon de mesure brut ou du bourrage.
+L'application garde automatiquement la moitié qui ressemble à une image ; le
+choix **Cadre** du panneau thermique permet de forcer *Moitié haute*, *Moitié
+basse* ou *Entier* si le pilote range les choses autrement.
+
+### Rotation, recadrage et contraste
+
+Le panneau thermique propose trois réglages, mémorisés :
+
+- **Cadre** : quelle moitié d'un flux empilé 160x240 afficher (*Auto*, *Moitié
+  haute*, *Moitié basse*, *Entier*) ;
+- **Rotation** : 0°, 90°, 180° ou 270° — l'image et les mesures tournent
+  ensemble, les points de mesure sont effacés ;
+- **Contraste** : renforce le contraste local (CLAHE). Utile quand le pilote
+  écrase la dynamique du flux.
+
+Les images agrandies (thermique 160x120) sont désormais rendues **en plus proche
+voisin** : les pixels restent nets au lieu d'être lissés. Les images réduites
+(microscope 1280x720) gardent le lissage, qui leur est favorable.
+
+### Zoom
+
+Chaque vue a ses boutons : **−**, le facteur (**100 %** pour ajuster), **+**.
+La molette zoome, le glisser-déplacer déplace, le double-clic ajuste. Au menu
+**Affichage** : *Zoom avant* (Ctrl++), *Zoom arrière* (Ctrl+-), *Ajuster*
+(Ctrl+0) pour le microscope.
 
 ### Calibrer en deux points
 

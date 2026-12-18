@@ -31,8 +31,10 @@ from app.core.thermal import (  # noqa: E402
     colorize,
     decode_temperature,
     fit_linear,
+    enhance_levels,
     frame_levels,
     matrix_stats,
+    rotate_levels,
     palette_lut,
 )
 
@@ -76,11 +78,16 @@ def _mt160(open_shutter: bool = False):
 
 
 def _open_case(frames: dict, options, attendu):
-    """Ouvre avec de fausses caméras et renvoie (index, backend) retenu."""
+    """Ouvre avec de fausses caméras et renvoie (index, backend) retenu.
 
-    def fake_open(index, width=0, height=0, fps=0, backend="DirectShow", convert_rgb=None, fourcc="MJPG"):
-        if (index, backend) in frames:
-            return _FakeCap(frames[(index, backend)])
+    Les clés de ``frames`` sont (index, backend, fourcc) : la même caméra peut
+    livrer une image ordinaire en MJPG et ses mesures en YUY2.
+    """
+
+    def fake_open(index, width=0, height=0, fps=0, backend="DirectShow", convert_rgb=None, fourcc=None):
+        for fourcc_key in (fourcc, None):
+            if (index, backend, fourcc_key) in frames:
+                return _FakeCap(frames[(index, backend, fourcc_key)])
         return None
 
     original = thermal_module.open_capture
@@ -279,13 +286,18 @@ def main() -> int:
     )
     check(
         "la caméra choisie est essayée en premier",
-        [item[0] for item in ordre[:3]] == [2, 2, 2] and ordre[0][1] == "Media Foundation",
+        [item.index for item in ordre[:3]] == [2, 2, 2] and ordre[0].backend == "Media Foundation",
         str(ordre[:3]),
     )
     check(
+        "le format YUY2 est demandé explicitement",
+        [item.fourcc for item in ordre[:6]].count("YUY2") == 3,
+        str([(item.backend, item.fourcc) for item in ordre[:6]]),
+    )
+    check(
         "les autres caméras suivent, vérifiées",
-        [(item[0], item[2]) for item in ordre[3:]] == [(3, True), (1, True)],
-        str(ordre[3:]),
+        [(item.index, item.verified) for item in ordre if item.verified] == [(3, True), (1, True)],
+        str([item for item in ordre if item.verified]),
     )
     strict = thermal_attempts(
         ThermalSettings(
@@ -297,17 +309,20 @@ def main() -> int:
     )
     check(
         "recherche stricte : seuls les flux vérifiés",
-        [(item[0], item[2]) for item in strict] == [(3, True)],
+        [(item.index, item.verified) for item in strict] == [(3, True)],
         str(strict),
     )
-    check("aucun doublon d'essai", len(ordre) == len({(i, b, c) for i, b, _v, c in ordre}))
+    check(
+        "aucun doublon d'essai",
+        len(ordre) == len({(i.index, i.backend, i.convert, i.fourcc, i.width, i.height) for i in ordre}),
+    )
 
     # ------------------------- choix de la caméra quand les index ne concordent pas
     couleur = np.full((480, 640, 3), 40, np.uint8)
     check(
         "index faux : thermique retrouvée ailleurs",
         _open_case(
-            {(2, "Media Foundation"): couleur, (3, "DirectShow"): _mt160()},
+            {(2, "Media Foundation", None): couleur, (3, "DirectShow", None): _mt160()},
             ThermalSettings(index=2, backend="Media Foundation", candidates=[(3, "DirectShow", True)]),
             (3, "DirectShow"),
         ),
@@ -315,7 +330,7 @@ def main() -> int:
     check(
         "thermique reconnue pendant l'obturateur",
         _open_case(
-            {(2, "Media Foundation"): _mt160(open_shutter=True)},
+            {(2, "Media Foundation", None): _mt160(open_shutter=True)},
             ThermalSettings(index=2, backend="Media Foundation"),
             (2, "Media Foundation"),
         ),
@@ -323,7 +338,7 @@ def main() -> int:
     check(
         "sans thermique : repli sur la caméra choisie",
         _open_case(
-            {(2, "Media Foundation"): couleur, (1, "DirectShow"): couleur},
+            {(2, "Media Foundation", None): couleur, (1, "DirectShow", None): couleur},
             ThermalSettings(index=2, backend="Media Foundation", candidates=[(1, "DirectShow", True)]),
             (2, "Media Foundation"),
         ),
@@ -331,7 +346,7 @@ def main() -> int:
     check(
         "recherche stricte sans thermique : rien",
         _open_case(
-            {(2, "Media Foundation"): couleur, (1, "DirectShow"): couleur},
+            {(2, "Media Foundation", None): couleur, (1, "DirectShow", None): couleur},
             ThermalSettings(
                 index=2,
                 backend="Media Foundation",
@@ -344,10 +359,99 @@ def main() -> int:
     check(
         "caméra choisie correcte",
         _open_case(
-            {(2, "Media Foundation"): _mt160()},
+            {(2, "Media Foundation", None): _mt160()},
             ThermalSettings(index=2, backend="Media Foundation"),
             (2, "Media Foundation"),
         ),
+    )
+    convertie = np.zeros((240, 160, 3), np.uint8)
+    convertie[120:] = np.random.RandomState(4).randint(0, 255, (120, 160, 3)).astype(np.uint8)
+    check(
+        "MJPG converti contourné par une demande YUY2",
+        _open_case(
+            {
+                (2, "Media Foundation", None): convertie,
+                (2, "Media Foundation", "YUY2"): _mt160(),
+            },
+            ThermalSettings(index=2, backend="Media Foundation"),
+            (2, "Media Foundation"),
+        ),
+    )
+    check(
+        "flux converti jamais gardé comme repli",
+        _open_case(
+            {(2, "Media Foundation", None): convertie, (2, "DirectShow", None): convertie},
+            ThermalSettings(index=2, backend="Media Foundation"),
+            None,
+        ),
+    )
+    # ------------------- rotation et contraste de l'image thermique
+    base = np.arange(12, dtype=np.float32).reshape(3, 4)
+    tourne = rotate_levels(base, 90)
+    check(
+        "rotation 90 degrés",
+        tourne.shape == (4, 3) and float(tourne[0, 0]) == 8.0 and float(tourne[0, -1]) == 0.0,
+        f"{tourne.shape} coins {float(tourne[0, 0])}/{float(tourne[0, -1])}",
+    )
+    check(
+        "rotation 180 = deux fois 90",
+        np.array_equal(rotate_levels(base, 180), rotate_levels(rotate_levels(base, 90), 90)),
+    )
+    check("rotation 0 inchangée", np.array_equal(rotate_levels(base, 0), base))
+    check("rotation 270 cohérente", np.array_equal(rotate_levels(base, 270), rotate_levels(base, -90)))
+
+    motif = np.zeros((120, 160), np.float32)
+    motif[20:40, 20:60] = 0.4
+    motif[70:100, 90:140] = 1.0
+    motif += np.linspace(0.0, 0.2, 160).astype(np.float32)
+    motif = motif + np.random.RandomState(0).normal(0, 0.02, motif.shape).astype(np.float32)
+    releve = enhance_levels(motif)
+
+    def detail(image) -> float:
+        return float(cv2.Laplacian(image.astype(np.float32), cv2.CV_32F).var())
+
+    check(
+        "contraste local renforcé",
+        releve.shape == motif.shape
+        and detail(releve) > detail(motif) * 1.5
+        and float(releve.max()) <= float(motif.max()) + 1e-3,
+        f"détail local {detail(motif):.4f} → {detail(releve):.4f}",
+    )
+    check("contraste laisse un aplat intact", np.array_equal(enhance_levels(np.full((8, 8), 5.0, np.float32)), np.full((8, 8), 5.0, np.float32)))
+
+    # ------------------- flux empilé en couleurs (160x240 -> 160x120)
+    empile = np.zeros((240, 160, 3), np.uint8)
+    empile[120:] = (
+        np.add.outer(np.linspace(20, 220, 120), np.linspace(10, 90, 160)).astype(np.uint8)[:, :, None]
+    )
+    niveaux_stack, type_stack = frame_levels(empile)
+    check(
+        "flux empilé recadré sur la bonne moitié",
+        type_stack == "y8" and niveaux_stack.shape == (120, 160),
+        f"{niveaux_stack.shape} {type_stack}",
+    )
+    haut_actif = empile.copy()
+    haut_actif[:120] = empile[120:]
+    haut_actif[120:] = 0
+    niveaux_haut, _ = frame_levels(haut_actif)
+    check(
+        "moitié haute retenue quand c'est elle qui porte l'image",
+        niveaux_haut.shape == (120, 160) and float(np.std(niveaux_haut)) > 10.0,
+        f"{niveaux_haut.shape} écart-type {float(np.std(niveaux_haut)):.1f}",
+    )
+    niveaux_entier, _ = frame_levels(empile, "entier")
+    check("mode entier conservé", niveaux_entier.shape == (240, 160), str(niveaux_entier.shape))
+    niveaux_force, _ = frame_levels(empile, "bas")
+    check("moitié basse forcée", niveaux_force.shape == (120, 160), str(niveaux_force.shape))
+    photo = np.random.RandomState(9).randint(0, 255, (480, 640, 3)).astype(np.uint8)
+    niveaux_photo, _ = frame_levels(photo)
+    check("image normale non recadrée", niveaux_photo.shape == (480, 640), str(niveaux_photo.shape))
+
+    niveaux_pairs, type_pairs = frame_levels(_mt160())
+    check(
+        "tampon YUY2 livré en paires de pixels",
+        type_pairs == "packed" and niveaux_pairs.shape == (120, 160),
+        f"{niveaux_pairs.shape} {type_pairs}",
     )
 
     # ------------------- lecture patiente : le pilote ne donne pas tout de suite

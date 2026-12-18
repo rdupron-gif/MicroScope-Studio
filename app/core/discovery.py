@@ -96,8 +96,56 @@ def signature_of(frame: np.ndarray | None) -> Signature:
                     f"{flat.size} octets, deux moitiés de bourrage",
                 )
 
+    if frame.ndim == 3 and frame.shape[2] == 2:
+        height, width = frame.shape[:2]
+        raw = frame.reshape(height, width * 2)
+        if height % 2 == 0 and height >= 64:
+            # Tampon rendu en paires de pixels : une moitié peut être du bourrage.
+            values = raw.astype(np.uint32)
+            block = (values[:, 0::2] | (values[:, 1::2] << 8)).astype(np.uint16)
+            half = height // 2
+            top = _is_padding(block[:half])
+            bottom = _is_padding(block[half:])
+            if top != bottom:
+                return Signature(
+                    "mt160",
+                    "mesures 16 bits compactées (YUY2)",
+                    True,
+                    0.98,
+                    f"{width}x{height}, moitié {'haute' if top else 'basse'} de bourrage",
+                )
+
     if frame.ndim == 3 and frame.shape[2] in (3, 4):
         channels = "BGR" if frame.shape[2] == 3 else "BGRA"
+        # Image « coupée en deux » ou doublée : le pilote a livré le tampon brut
+        # converti en couleurs (souvent via MJPG). La conversion détruit la
+        # mesure 16 bits : ce flux n'est pas exploitable, il ne faut pas
+        # l'afficher comme si c'était de la température.
+        if frame.dtype == np.uint8 and frame.shape[2] == 3:
+            height, width = frame.shape[:2]
+            if height % 2 == 0 and height >= 64 and width >= 32:
+                half = height // 2
+                top_std = float(np.std(frame[:half], axis=(0, 1)).mean())
+                bottom_std = float(np.std(frame[half:], axis=(0, 1)).mean())
+                # Une image toute plate n'est pas un flux dégradé : c'est une
+                # image ordinaire (ou un cache fermé), on ne la rejette pas.
+                # Le seuil tolère le bruit de compression JPEG du pilote.
+                split = (top_std < 8.0) != (bottom_std < 8.0) and max(top_std, bottom_std) >= 8.0
+                duplicated = False
+                if not split and top_std >= 8.0 and bottom_std >= 8.0:
+                    gap = np.abs(
+                        frame[:half].astype(np.int16) - frame[half:].astype(np.int16)
+                    )
+                    duplicated = float(np.mean(gap)) < 3.0
+                if split or duplicated:
+                    aspect = "coupée" if split else "doublée"
+                    return Signature(
+                        "converti",
+                        f"image {aspect} en deux (flux converti par le pilote)",
+                        False,
+                        0.9,
+                        f"{width}x{height} BGR",
+                    )
         return Signature(
             "couleur",
             "image couleur 8 bits",

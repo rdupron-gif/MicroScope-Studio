@@ -7,7 +7,7 @@ import math
 import numpy as np
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from ..core.thermal import palette_lut
 from .theme import colors
@@ -39,10 +39,14 @@ class ImageView(QWidget):
 
     hovered = Signal(QPointF, bool)   # position en coordonnées image, dans l'image ?
     clicked = Signal(QPointF)
+    zoomChanged = Signal(float)       # facteur de zoom (1.0 = ajusté au cadre)
 
     def __init__(self, empty_text: str = "Aucun signal vidéo", parent=None):
         super().__init__(parent)
-        self.setMinimumSize(360, 260)
+        # Minimum modeste : une taille plancher trop grande (360x260) empêche
+        # les panneaux étroits de se mettre en page, et Qt finit par poser les
+        # widgets les uns sur les autres.
+        self.setMinimumSize(240, 150)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.CrossCursor)
@@ -62,7 +66,9 @@ class ImageView(QWidget):
         self._colorbar: tuple[float, float, str, str] | None = None
         self._aspect: float | None = None
         policy = self.sizePolicy()
-        policy.setHeightForWidth(True)
+        policy.setHeightForWidth(False)
+        policy.setVerticalPolicy(QSizePolicy.Policy.Expanding)
+        policy.setHorizontalPolicy(QSizePolicy.Policy.Expanding)
         self.setSizePolicy(policy)
 
     # ------------------------------------------------------------- contenu
@@ -110,22 +116,20 @@ class ImageView(QWidget):
         self.update()
 
     def set_aspect_lock(self, ratio: float | None) -> None:
-        """Impose un rapport largeur/hauteur (None = libre)."""
+        """Mémorise le rapport largeur/hauteur de l'image affichée.
+
+        L'image est déjà ajustée à son cadre par ``image_rect()``, qui conserve
+        le rapport : il ne faut **pas** passer par ``heightForWidth``, sinon une
+        image en portrait (160x240) réclame une hauteur supérieure à la place
+        disponible et la mise en page se retrouve avec des widgets qui se
+        chevauchent (le tableau des mesures par-dessus l'image).
+        """
         if ratio is not None and ratio <= 0:
             ratio = None
         if ratio == self._aspect:
             return
         self._aspect = ratio
-        self.updateGeometry()
         self.update()
-
-    def hasHeightForWidth(self) -> bool:  # noqa: N802
-        return self._aspect is not None
-
-    def heightForWidth(self, width: int) -> int:  # noqa: N802
-        if not self._aspect:
-            return -1
-        return int(width / self._aspect)
 
     def set_colorbar(self, vmin: float | None, vmax: float | None, palette: str, unit: str = "°C") -> None:
         self._colorbar = None if vmin is None or vmax is None else (float(vmin), float(vmax), palette, unit)
@@ -134,7 +138,26 @@ class ImageView(QWidget):
     def reset_view(self) -> None:
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
+        self.zoomChanged.emit(self._zoom)
         self.update()
+
+    # --------------------------------------------------------------- zoom
+    def zoom(self) -> float:
+        return self._zoom
+
+    def set_zoom(self, value: float) -> None:
+        self._zoom = float(min(12.0, max(1.0, value)))
+        if self._zoom <= 1.01:
+            self.reset_view()
+            return
+        self.zoomChanged.emit(self._zoom)
+        self.update()
+
+    def zoom_in(self) -> None:
+        self.set_zoom(self._zoom * 1.25)
+
+    def zoom_out(self) -> None:
+        self.set_zoom(self._zoom / 1.25)
 
     # --------------------------------------------------------- géométrie
     def image_rect(self) -> QRectF:
@@ -170,7 +193,13 @@ class ImageView(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802 (API Qt)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        # Une image agrandie (thermique 160x120) reste nette en plus proche
+        # voisin ; une image réduite (microscope 1280x720) profite du lissage.
+        scale = 1.0
+        if self._pixmap is not None and self._image_size.width() > 0:
+            rect = self.image_rect()
+            scale = rect.width() / max(1, self._image_size.width())
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, scale < 1.0)
         theme = colors()
         painter.fillRect(self.rect(), QColor(theme.canvas))
 
@@ -358,6 +387,7 @@ class ImageView(QWidget):
             dx = (after.x() - before.x()) / max(1, self._image_size.width()) * rect.width()
             dy = (after.y() - before.y()) / max(1, self._image_size.height()) * rect.height()
             self._pan = QPointF(self._pan.x() + dx, self._pan.y() + dy)
+        self.zoomChanged.emit(self._zoom)
         self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802

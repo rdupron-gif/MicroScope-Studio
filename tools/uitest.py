@@ -159,6 +159,74 @@ def main() -> int:
         str(sorted({item[0] for item in forces})),
     )
 
+    # ------------- mise en page du panneau thermique (image en portrait)
+    from PySide6.QtWidgets import QSplitter
+    from app.core.thermal import ThermalFrame
+
+    image_portrait = np.zeros((240, 160, 3), np.uint8)
+    image_portrait[120:] = (np.random.RandomState(7).randint(0, 255, (120, 160, 3))).astype(np.uint8)
+    window._on_thermal_frame(
+        ThermalFrame(
+            image=image_portrait,
+            values=np.zeros((240, 160), np.float32),
+            encoding="y8",
+            unit="niveau",
+            calibrated=False,
+            vmin=0.0,
+            vmax=255.0,
+            stats={"min": 0.0, "max": 253.0, "center": 138.0, "mean": 120.0,
+                   "min_pos": (0, 0), "max_pos": (70, 160)},
+        )
+    )
+    splitter = window.findChild(QSplitter)
+    if splitter is not None:
+        splitter.setSizes([520, 420])
+    app.processEvents()
+
+    vue = window.thermal_view
+    mesures = window._value_labels["centre"].parentWidget()
+    check(
+        "panneau thermique : pas de chevauchement",
+        vue.geometry().bottom() <= mesures.geometry().top(),
+        f"image {vue.geometry().bottom()} / mesures {mesures.geometry().top()}",
+    )
+    rect = vue.image_rect()
+    check(
+        "image thermique en portrait respectée",
+        rect.height() > 0 and abs(rect.width() / rect.height() - 160 / 240) < 0.02,
+        f"rapport {rect.width() / max(1.0, rect.height()):.3f}",
+    )
+    check(
+        "Image thermique : minimum raisonnable",
+        vue.minimumHeight() <= 200 and vue.minimumWidth() <= 260,
+        f"{vue.minimumWidth()}x{vue.minimumHeight()}",
+    )
+
+    # ------------------------------------------------- zoom et rotation
+    vue = window.micro_view
+    vue.reset_view()
+    vue.zoom_in()
+    check("zoom avant microscope", vue.zoom() > 1.05, f"×{vue.zoom():.2f}")
+    vue.zoom_out()
+    vue.zoom_out()
+    check("zoom arrière revient à l'ajustement", vue.zoom() <= 1.01, f"×{vue.zoom():.2f}")
+    window.action_zoom_in.trigger()
+    check("raccourci de zoom avant", vue.zoom() > 1.05, f"×{vue.zoom():.2f}")
+    window.action_zoom_fit.trigger()
+    check("raccourci d'ajustement", vue.zoom() <= 1.01, f"×{vue.zoom():.2f}")
+
+    window.rotation_box.setCurrentIndex(window.rotation_box.findData(90))
+    app.processEvents()
+    check(
+        "rotation thermique mémorisée",
+        int(settings["thermal_rotation"]) == 90,
+        str(settings["thermal_rotation"]),
+    )
+    window.enhance_box.setChecked(True)
+    check("contraste thermique mémorisé", bool(settings["thermal_enhance"]))
+    window.rotation_box.setCurrentIndex(window.rotation_box.findData(0))
+    window.enhance_box.setChecked(False)
+
     rapport = window._write_thermal_report(
         {
             0: {

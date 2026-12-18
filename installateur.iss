@@ -3,7 +3,7 @@
 ; ou double-clic sur fabriquer_installeur.bat
 
 #define AppName "MicroScope Studio"
-#define AppVersion "1.2.0"
+#define AppVersion "1.5.0"
 #define AppPublisher "Rémy Dupron"
 #define AppExe "MicroScope Studio.exe"
 #define SourceDirName "dist\MicroScope Studio"
@@ -15,7 +15,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion=1.2.0.0
+VersionInfoVersion=1.5.0.0
 VersionInfoDescription={#AppName} — microscope USB et caméra thermique
 VersionInfoProductName={#AppName}
 VersionInfoCompany={#AppPublisher}

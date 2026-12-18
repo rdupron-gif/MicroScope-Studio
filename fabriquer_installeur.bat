@@ -1,5 +1,5 @@
 @echo off
-rem Fabrique le programme d'installation (dist\MicroScope Studio Setup 1.2.0.exe)
+rem Fabrique le programme d'installation (dist\MicroScope Studio Setup 1.5.0.exe)
 setlocal
 cd /d "%~dp0"
 
@@ -25,7 +25,7 @@ echo Fabrication du programme d'installation...
 if errorlevel 1 goto :err
 
 echo.
-echo Installeur pret : dist\MicroScope Studio Setup 1.2.0.exe
+echo Installeur pret : dist\MicroScope Studio Setup 1.5.0.exe
 pause
 exit /b 0
 

@@ -11,6 +11,7 @@ from PySide6.QtCore import QPointF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QGuiApplication, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QScrollArea,
     QCheckBox,
     QListWidget,
     QComboBox,
@@ -192,6 +193,16 @@ class MainWindow(QMainWindow):
         self.action_quit.setShortcut(QKeySequence("Ctrl+Q"))
         self.action_quit.triggered.connect(self.close)
 
+        self.action_zoom_in = QAction("Zoom avant", self)
+        self.action_zoom_in.setShortcut(QKeySequence("Ctrl++"))
+        self.action_zoom_in.triggered.connect(lambda: self.micro_view.zoom_in())
+        self.action_zoom_out = QAction("Zoom arrière", self)
+        self.action_zoom_out.setShortcut(QKeySequence("Ctrl+-"))
+        self.action_zoom_out.triggered.connect(lambda: self.micro_view.zoom_out())
+        self.action_zoom_fit = QAction("Ajuster l'image", self)
+        self.action_zoom_fit.setShortcut(QKeySequence("Ctrl+0"))
+        self.action_zoom_fit.triggered.connect(lambda: self.micro_view.reset_view())
+
         self.action_thermal_panel = QAction("Afficher le panneau thermique", self)
         self.action_thermal_panel.setCheckable(True)
         self.action_thermal_panel.setChecked(bool(self.settings["show_thermal_panel"]))
@@ -224,6 +235,10 @@ class MainWindow(QMainWindow):
         view_menu = menu.addMenu("Affichage")
         view_menu.addAction(self.action_fullscreen)
         view_menu.addAction(self.action_thermal_panel)
+        view_menu.addSeparator()
+        view_menu.addAction(self.action_zoom_in)
+        view_menu.addAction(self.action_zoom_out)
+        view_menu.addAction(self.action_zoom_fit)
 
         theme_menu = view_menu.addMenu("Thème")
         self._theme_actions: list[QAction] = []
@@ -291,12 +306,14 @@ class MainWindow(QMainWindow):
         self.micro_info.setWordWrap(False)
         micro_header.addWidget(self.micro_info)
         micro_header.addStretch(1)
-        self.zoom_hint = hint_label("molette : zoom · glisser : déplacer · double-clic : recadrer")
+        self.zoom_hint = hint_label("molette : zoom · glisser : déplacer")
         micro_header.addWidget(self.zoom_hint)
         micro_layout.addLayout(micro_header)
 
         self.micro_view = ImageView("Branchez le microscope puis sélectionnez-le ci-dessus")
+        self.micro_view.setToolTip("Molette : zoom · glisser : déplacer · double-clic : ajuster")
         self.micro_view.set_colorbar(None, None, "ironbow")
+        micro_header.addWidget(self._zoom_bar(self.micro_view))
         micro_layout.addWidget(self.micro_view, 1)
         splitter.addWidget(micro_card)
 
@@ -359,11 +376,55 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.refresh_button)
         return bar
 
+    def _zoom_bar(self, view) -> QWidget:
+        """Petits boutons de zoom (−, facteur, +) pour une vue."""
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        minus = QPushButton("−")
+        minus.setObjectName("ghost")
+        minus.setFixedWidth(26)
+        minus.setToolTip("Zoom arrière (molette vers le bas)")
+        minus.clicked.connect(view.zoom_out)
+        label = QPushButton("100 %")
+        label.setObjectName("ghost")
+        label.setToolTip("Clic : ajuster l'image au cadre")
+        label.clicked.connect(view.reset_view)
+        plus = QPushButton("+")
+        plus.setObjectName("ghost")
+        plus.setFixedWidth(26)
+        plus.setToolTip("Zoom avant (molette vers le haut)")
+        plus.clicked.connect(view.zoom_in)
+        for widget in (minus, label, plus):
+            widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            row.addWidget(widget)
+
+        def refresh(factor: float) -> None:
+            label.setText("100 %" if factor <= 1.01 else f"×{factor:.1f}")
+
+        view.zoomChanged.connect(refresh)
+        return box
+
     def _build_thermal_panel(self) -> QWidget:
         card = QFrame()
         card.setObjectName("card")
-        card.setMinimumWidth(340)
-        layout = QVBoxLayout(card)
+        card.setMinimumWidth(420)
+        outer = QVBoxLayout(card)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # Le panneau est défilable : si la fenêtre est courte, le contenu garde
+        # sa taille et une barre apparaît, au lieu que Qt tasse les widgets les
+        # uns sur les autres.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.viewport().setAutoFillBackground(False)
+        holder = QWidget()
+        holder.setAutoFillBackground(False)
+        layout = QVBoxLayout(holder)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
@@ -379,7 +440,10 @@ class MainWindow(QMainWindow):
         self.thermal_view.set_aspect_lock(4.0 / 3.0)
         self.thermal_view.hovered.connect(self._on_thermal_hover)
         self.thermal_view.clicked.connect(self._on_thermal_click)
-        layout.addWidget(self.thermal_view, 0)
+        self.thermal_view.setToolTip("Molette : zoom · glisser : déplacer · double-clic : ajuster")
+        header.addWidget(self._zoom_bar(self.thermal_view))
+        # L'image prend la place restante : c'est elle qu'on vient regarder.
+        layout.addWidget(self.thermal_view, 1)
 
         # mesures
         measure_card = QFrame()
@@ -397,21 +461,27 @@ class MainWindow(QMainWindow):
             ("max", "Maximum"),
             ("moyenne", "Zone (9×9)"),
         ]
-        for row, (key, label) in enumerate(cells):
+        # Deux couples (libellé / valeur) par ligne : le tableau tient sur trois
+        # lignes au lieu de cinq et laisse la place à l'image.
+        for position, (key, label) in enumerate(cells):
+            row, column = divmod(position, 2)
             caption = hint_label(label)
             value = QLabel("—")
             value.setObjectName("valueBig" if key == "curseur" else "value")
             value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            grid.addWidget(caption, row, 0)
-            grid.addWidget(value, row, 1)
+            grid.addWidget(caption, row, column * 2)
+            grid.addWidget(value, row, column * 2 + 1)
             self._value_labels[key] = value
         grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
         layout.addWidget(measure_card)
 
         # réglages d'affichage
         controls = QHBoxLayout()
         controls.setSpacing(6)
         self.palette_box = QComboBox()
+        self.palette_box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.palette_box.setMinimumWidth(110)
         for code in PALETTES:
             self.palette_box.addItem(PALETTE_LABELS.get(code, code), code)
         position = self.palette_box.findData(str(self.settings["thermal_palette"]))
@@ -419,20 +489,70 @@ class MainWindow(QMainWindow):
         self.palette_box.currentIndexChanged.connect(self._on_palette_changed)
         controls.addWidget(QLabel("Palette"))
         controls.addWidget(self.palette_box, 1)
+        controls.addWidget(QLabel("Cadre"))
+        self.stack_box = QComboBox()
+        self.stack_box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.stack_box.setMinimumWidth(110)
+        self.stack_box.setToolTip(
+            "Flux empilé (160x240) : « auto » garde la moitié qui ressemble à une "
+            "image, « haut » / « bas » forcent la moitié, « entier » montre tout."
+        )
+        for code, label in (
+            ("auto", "Auto"),
+            ("haut", "Moitié haute"),
+            ("bas", "Moitié basse"),
+            ("entier", "Entier"),
+        ):
+            self.stack_box.addItem(label, code)
+        position = self.stack_box.findData(str(self.settings["thermal_stack"]))
+        self.stack_box.setCurrentIndex(max(0, position))
+        self.stack_box.currentIndexChanged.connect(self._on_stack_changed)
+        controls.addWidget(self.stack_box, 1)
         layout.addLayout(controls)
+
+        adjust = QHBoxLayout()
+        adjust.setSpacing(6)
+        adjust.addWidget(QLabel("Rotation"))
+        self.rotation_box = QComboBox()
+        self.rotation_box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.rotation_box.setMinimumWidth(80)
+        self.rotation_box.setToolTip("Faire pivoter l'image thermique")
+        for degrees in (0, 90, 180, 270):
+            self.rotation_box.addItem(f"{degrees}°", degrees)
+        position = self.rotation_box.findData(int(self.settings["thermal_rotation"]))
+        self.rotation_box.setCurrentIndex(max(0, position))
+        self.rotation_box.currentIndexChanged.connect(self._on_rotation_changed)
+        adjust.addWidget(self.rotation_box, 1)
+        self.enhance_box = QCheckBox("Contraste")
+        self.enhance_box.setToolTip(
+            "Renforce le contraste local (CLAHE) : utile quand la dynamique du "
+            "flux est écrasée par le pilote."
+        )
+        self.enhance_box.setChecked(bool(self.settings["thermal_enhance"]))
+        self.enhance_box.toggled.connect(self._on_enhance_changed)
+        adjust.addWidget(self.enhance_box, 1)
+        layout.addLayout(adjust)
 
         range_row = QHBoxLayout()
         range_row.setSpacing(6)
         self.auto_range_box = QCheckBox("Échelle auto")
+        self.auto_range_box.setToolTip(
+            "Coché : l'échelle suit les valeurs de l'image. Décoché : les bornes "
+            "saisies ci-dessous sont utilisées."
+        )
         self.auto_range_box.setChecked(bool(self.settings["thermal_auto_range"]))
         self.auto_range_box.toggled.connect(self._on_range_changed)
         range_row.addWidget(self.auto_range_box)
         self.vmin_spin = QDoubleSpinBox()
+        self.vmin_spin.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.vmin_spin.setMinimumWidth(96)
         self.vmin_spin.setRange(-40, 1000)
         self.vmin_spin.setDecimals(1)
         self.vmin_spin.setValue(float(self.settings["thermal_min"]))
         self.vmin_spin.setSuffix(" °C")
         self.vmax_spin = QDoubleSpinBox()
+        self.vmax_spin.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.vmax_spin.setMinimumWidth(96)
         self.vmax_spin.setRange(-40, 1500)
         self.vmax_spin.setDecimals(1)
         self.vmax_spin.setValue(float(self.settings["thermal_max"]))
@@ -449,20 +569,24 @@ class MainWindow(QMainWindow):
         points_header.setSpacing(6)
         points_header.addWidget(title_label("Points de mesure"))
         points_header.addStretch(1)
-        clear_points = QPushButton("Tout effacer")
+        clear_points = QPushButton("Effacer")
+        clear_points.setToolTip("Effacer tous les points de mesure")
         clear_points.setObjectName("ghost")
+        clear_points.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         clear_points.clicked.connect(self._clear_points)
         points_header.addWidget(clear_points)
         layout.addLayout(points_header)
 
         self.points_list = QListWidget()
-        self.points_list.setMaximumHeight(118)
-        self.points_list.setMinimumHeight(70)
+        self.points_list.setMaximumHeight(110)
+        self.points_list.setMinimumHeight(64)
         layout.addWidget(self.points_list)
 
         self.thermal_bottom = hint_label("Cliquez sur l'image pour poser un point de mesure.")
+        self.thermal_bottom.setWordWrap(True)
         layout.addWidget(self.thermal_bottom)
-        layout.addStretch(1)
+        scroll.setWidget(holder)
+        outer.addWidget(scroll)
         return card
 
     def _build_statusbar(self) -> None:
@@ -850,6 +974,9 @@ class MainWindow(QMainWindow):
             profile=profile,
             candidates=self._thermal_candidates(index, force=force),
             strict=force,
+            stack=str(self.settings["thermal_stack"]),
+            rotation=int(self.settings["thermal_rotation"] or 0),
+            enhance=bool(self.settings["thermal_enhance"]),
         )
         worker = ThermalWorker(options, self)
         worker.frame_ready.connect(self._on_thermal_frame)
@@ -919,7 +1046,20 @@ class MainWindow(QMainWindow):
         self._remember_thermal()
         self._thermal_search = False
         self._restore_microscope()
-        self.thermal_state.setText("en ligne")
+        worker = self.thermal_worker
+        if worker is not None and not worker.thermal_ok:
+            # La caméra répond, mais ne transporte pas de mesure (flux converti
+            # par le pilote, ou simple image). On le dit, plutôt que d'afficher
+            # des « niveaux » qui ressemblent à des températures.
+            self.thermal_state.setText("flux non thermique")
+            self.thermal_bottom.setText(
+                "Cette caméra ne livre pas de mesure exploitable : le pilote "
+                "convertit le flux. Essayez « Rechercher la caméra thermique » "
+                "ou transmettez le rapport automatique."
+            )
+            self.info_label.setText("Flux non thermique : mesures indisponibles.")
+        else:
+            self.thermal_state.setText("en ligne")
         self.thermal_view.set_empty_text("Démarrage du capteur thermique (environ 3 secondes)…")
         self.thermal_badge.setText(description.split("(")[0].strip())
 
@@ -1058,6 +1198,34 @@ class MainWindow(QMainWindow):
     def _clear_measure_values(self) -> None:
         for label in self._value_labels.values():
             label.setText("—")
+
+    def _on_rotation_changed(self, _position: int) -> None:
+        degrees = int(self.rotation_box.currentData() or 0)
+        self.settings["thermal_rotation"] = degrees
+        self.settings.save()
+        # La rotation change la géométrie : les points posés ne veulent plus
+        # rien dire, on les efface.
+        self._measure_points.clear()
+        if hasattr(self, "points_list"):
+            self.points_list.clear()
+        worker = self.thermal_worker
+        if worker is not None:
+            worker.update_display(rotation=degrees)
+
+    def _on_enhance_changed(self, checked: bool) -> None:
+        self.settings["thermal_enhance"] = bool(checked)
+        self.settings.save()
+        worker = self.thermal_worker
+        if worker is not None:
+            worker.update_display(enhance=bool(checked))
+
+    def _on_stack_changed(self, _position: int) -> None:
+        code = str(self.stack_box.currentData() or "auto")
+        self.settings["thermal_stack"] = code
+        self.settings.save()
+        worker = self.thermal_worker
+        if worker is not None:
+            worker.update_display(stack=code)
 
     def _on_palette_changed(self, _index: int) -> None:
         palette = self.palette_box.currentData() or "ironbow"
